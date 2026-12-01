@@ -10,6 +10,9 @@ import (
 // GreenplumOrPostgres ...
 var GreenplumOrPostgres = "greenplum"
 
+// ServerVersionNum stores the PostgreSQL/Greenplum server version number (e.g., 120012 for GP7)
+var ServerVersionNum int
+
 // DBTables store house of all tables
 type DBTables struct {
 	Schema string
@@ -80,6 +83,15 @@ func dbVersion() {
 		Fatalf("Encountered error when connecting to the database, err: %v", err)
 	}
 	Infof("Version of the database: %s", version)
+
+	// Get numeric server version to distinguish GP6 (< 120000) and GP7+ (>= 120000)
+	versionNumQuery := "SELECT current_setting('server_version_num')::int"
+	_, err = db.QueryOne(pg.Scan(&ServerVersionNum), versionNumQuery)
+	if err != nil {
+		Debugf("query: %s", versionNumQuery)
+		Debugf("Failed to get server_version_num, err: %v", err)
+	}
+
 	postgresOrGreenplum()
 }
 
@@ -148,6 +160,14 @@ func allTablesGPDB(whereClause string) []DBTables {
 	db := ConnectDB()
 	defer db.Close()
 
+	// GP7 (PG 12+) removed pg_class.relstorage in favor of pg_am
+	storageJoin := ""
+	storageFilter := "AND       c.relstorage IN ('a','h','c')"
+	if ServerVersionNum >= 120000 {
+		storageJoin = "LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam"
+		storageFilter = "AND       am.amname IN ('heap', 'ao_row', 'ao_column')"
+	}
+
 	// The query
 	query := `
 SELECT    n.nspname AS SCHEMA, 
@@ -155,18 +175,18 @@ SELECT    n.nspname AS SCHEMA,
 FROM      pg_catalog.pg_class c 
 LEFT JOIN pg_catalog.pg_namespace n 
 ON        n.oid = c.relnamespace 
-WHERE     c.relkind IN ( 'r', '' ) 
+%s
+WHERE     c.relkind = 'r' 
 AND       n.nspname <> 'pg_catalog' 
 AND       n.nspname <> 'information_schema' 
 AND       n.nspname !~ '^pg_toast' 
-AND       n.nspname <> 'gp_toolkit' 
-AND       c.relkind = 'r' 
-AND       c.relstorage IN ('a','h','c') 
+AND       n.nspname !~ '^gp_toolkit' 
+%s
 %s 
 ORDER BY  1
 `
-	// add where clause
-	query = fmt.Sprintf(query, whereClause)
+	// add storage join/filter and where clause
+	query = fmt.Sprintf(query, storageJoin, storageFilter, whereClause)
 
 	// execute the query
 	_, err := db.Query(&result, query)
